@@ -1,6 +1,9 @@
 name: kindle-opinion-epub
 
 on:
+  schedule:
+    # UTC 23:00 = 北京时间每天早上 7:00
+    - cron: "0 23 * * *"
   workflow_dispatch:
 
 permissions:
@@ -9,10 +12,18 @@ permissions:
 jobs:
   send-article:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Restore pushed article history
+        uses: actions/cache@v4
+        with:
+          path: pushed_urls.txt
+          key: pushed-history-${{ github.run_id }}
+          restore-keys: |
+            pushed-history-
 
       - name: Set up Python 3.11
         uses: actions/setup-python@v5
