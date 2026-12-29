@@ -49,6 +49,7 @@ def fetch_html(url):
             "User-Agent": USER_AGENT,
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
             "Accept-Language": "en-US,en;q=0.9",
+            "X-Return-Format": "html",
         },
         timeout=30,
     )
@@ -65,7 +66,7 @@ def _clean_paragraphs(p_nodes):
     paragraphs = []
     seen = set()
     for p in p_nodes:
-        if p.find_parent(["figure", "figcaption", "aside", "nav", "footer"]):
+        if p.find_parent(["figure", "figcaption", "aside", "nav", "footer", "li"]):
             continue
 
         in_promo = False
@@ -107,13 +108,13 @@ def extract_article(html):
     soup = BeautifulSoup(html, "lxml")
 
     title = ""
-    og_title = soup.select_one('meta[property="og:title"]')
-    if og_title and og_title.get("content"):
-        title = og_title["content"].strip()
+    h1 = soup.select_one("h1[data-gu-name='headline']") or soup.select_one("article h1") or soup.find("h1")
+    if h1:
+        title = h1.get_text(" ", strip=True)
     if not title:
-        h1 = soup.select_one("h1[data-gu-name='headline']") or soup.select_one("article h1") or soup.find("h1")
-        if h1:
-            title = h1.get_text(" ", strip=True)
+        og_title = soup.select_one('meta[property="og:title"]')
+        if og_title and og_title.get("content"):
+            title = og_title["content"].strip()
     if not title and soup.title:
         title = soup.title.get_text(" ", strip=True)
     title = re.sub(r"\s*\|\s*(?:Opinion\s*\|\s*)?The Guardian.*$", "", title).strip()
@@ -289,7 +290,13 @@ def send_email(epub_bytes, title):
 def main():
     stage = "抓取 (fetch_html)"
     try:
-        html = fetch_html(ARTICLE_URL)
+        try:
+            html = fetch_html(ARTICLE_URL)
+            fetch_status = "HTTP 200（直连）"
+        except Exception as direct_exc:
+            print(f"[FETCH] 直连未成功（{type(direct_exc).__name__}: {direct_exc}），回退 Jina Reader 只读转发获取同一篇文章")
+            html = fetch_html("https://r.jina.ai/" + ARTICLE_URL)
+            fetch_status = "HTTP 200（经 Jina Reader 转发）"
 
         stage = "正文提取 (extract_article)"
         title, author, date, paragraphs = extract_article(html)
@@ -305,7 +312,7 @@ def main():
         smtp_result = send_email(epub_bytes, full_title)
 
         print("===== 运行结果汇总 =====")
-        print("抓取状态: HTTP 200")
+        print(f"抓取状态: {fetch_status}")
         print(f"正文段落数: {len(paragraphs)}")
         print(f"词数: {word_count}")
         print(f"EPUB 字节数: {len(epub_bytes)}")
