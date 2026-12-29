@@ -21,6 +21,7 @@ OFFICIAL_SECTIONS = {
     "technology": ("https://www.theguardian.com/technology", "The Guardian Technology"),
 }
 DOMESTIC_LIST_URL = "https://readen.cn/journals/guardian"
+API_SEARCH_URL = "https://content.guardianapis.com/search"
 JINA_PREFIX = "https://r.jina.ai/"
 HISTORY_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pushed_urls.txt")
 
@@ -452,9 +453,88 @@ def _pick_best(items):
     return None
 
 
+def select_via_api_section(section, history):
+    key = os.environ.get("GUARDIAN_API_KEY", "").strip()
+    if not key:
+        return []
+    label = OFFICIAL_SECTIONS[section][1]
+    resp = requests.get(
+        API_SEARCH_URL,
+        params={
+            "api-key": key,
+            "section": section,
+            "show-fields": "body,byline,wordcount",
+            "page-size": 30,
+            "order-by": "newest",
+        },
+        timeout=25,
+    )
+    print(f"[API] 官方 API 栏目 {section}: HTTP {resp.status_code}", flush=True)
+    if resp.status_code != 200:
+        raise RuntimeError(f"官方 API {section} 返回 HTTP {resp.status_code}: {resp.text[:150]!r}")
+    results = resp.json().get("response", {}).get("results", [])
+
+    scored = []
+    for it in results:
+        url = normalize_url(it.get("webUrl", ""))
+        if not url or url in history:
+            continue
+        raw_title = it.get("webTitle", "")
+        if re.search(r"\|\s*Letters?$", raw_title, re.I):
+            continue
+        f = it.get("fields", {}) or {}
+        body_html = f.get("body") or ""
+        wc_api = int(f.get("wordcount") or 0)
+        if wc_api and not (FALLBACK_MIN_WORDS - 40 <= wc_api <= FALLBACK_MAX_WORDS + 40):
+            continue
+        if not body_html:
+            continue
+        soup = BeautifulSoup(body_html, "lxml")
+        paras = _clean_paragraphs(soup.find_all("p"))
+        title = re.sub(r"\s*\|\s*(?:Opinion\s*\|\s*)?The Guardian.*$", "", raw_title).strip()
+        wc = sum(len(p.split()) for p in paras)
+        if len(paras) < 4 or wc < FALLBACK_MIN_WORDS:
+            continue
+        date = (it.get("webPublicationDate") or "")[:10] or datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        author = f.get("byline") or ""
+        s, info = score_paragraphs(title, paras)
+        print(
+            f"[SELECT] 官方API候选({section}) 得分={s:.1f} 词数={wc} 段数={len(paras)} "
+            f"均句长={info['avg_sent']} 长词比={info['long_ratio']}% | {title[:70]}",
+            flush=True,
+        )
+        scored.append((s, url, title, author, date, paras, label))
+
+    print(f"[SELECT] 官方 API 栏目 {section} 共筛出 {len(scored)} 篇候选正文", flush=True)
+    return scored
+
+
 def choose_article():
     history = load_history()
     print(f"[SELECT] 已推送历史记录 {len(history)} 篇（将自动跳过）", flush=True)
+
+    if os.environ.get("GUARDIAN_API_KEY", "").strip():
+        try:
+            opinion_api = select_via_api_section("commentisfree", history)
+            chosen = _pick_best(opinion_api)
+            if chosen is None:
+                print("[SELECT] 官方 API Opinion 无 400–700 词合适候选，降级官方 API 经济/科技", flush=True)
+                econ_tech_api = []
+                for sec in ("business", "technology"):
+                    try:
+                        econ_tech_api.extend(select_via_api_section(sec, history))
+                    except Exception as exc:
+                        print(f"[SELECT] 官方 API {sec} 失败：{str(exc)[:120]}", flush=True)
+                chosen = _pick_best(econ_tech_api)
+            if chosen is not None:
+                score, url, title, author, date, paras, source = chosen
+                print(f"[SELECT] 最终选定：来源={source}（官方API），URL={url}，标题={title!r}，词数={sum(len(p.split()) for p in paras)}，得分={score:.1f}", flush=True)
+                return title, author, date, paras, source, url
+        except Exception as exc:
+            print(f"[SELECT] 官方 API 抓取异常：{str(exc)[:150]}，尝试后续备用通道", flush=True)
+    else:
+        print("[SELECT] 未配置 GUARDIAN_API_KEY，使用网页备用抓取", flush=True)
+
     direct_state = {"ok": True}
 
     opinion = []
@@ -488,7 +568,7 @@ def choose_article():
     return title, author, date, paras, source, url
 
 
-def build_epub(title, source, date, paragraphs):
+def build_epub(title, source, date, paragraphs, source_url=""):
     word_count = sum(len(p.split()) for p in paragraphs)
     full_title = f"{date} | {title} | 约 {word_count} 词"
 
@@ -517,6 +597,8 @@ def build_epub(title, source, date, paragraphs):
         f"<h1>{escape(full_title)}</h1>",
         f"<p class=\"meta\">{escape(source)} · {escape(date)} · 约 {word_count} 词</p>",
     ]
+    if source_url:
+        body_parts.append(f"<p class=\"meta\">原文：<a href=\"{escape(source_url)}\">{escape(source_url)}</a></p>")
     body_parts.extend(f"<p>{escape(p)}</p>" for p in paragraphs)
 
     chapter = epub.EpubHtml(title=full_title, file_name="article.xhtml", lang="en")
@@ -600,7 +682,7 @@ def main():
         full_title = f"{date} | {title} | 约 {sum(len(p.split()) for p in paragraphs)} 词"
 
         stage = "EPUB 生成"
-        epub_bytes = build_epub(title, source, date, paragraphs)
+        epub_bytes = build_epub(title, source, date, paragraphs, url)
         print(f"[EPUB] 生成成功：{len(epub_bytes)} 字节，正文段落数={len(paragraphs)}，词数={sum(len(p.split()) for p in paragraphs)}")
 
         stage = "SMTP 发送"
