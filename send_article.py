@@ -22,6 +22,8 @@ OFFICIAL_SECTIONS = {
 }
 DOMESTIC_LIST_URL = "https://readen.cn/journals/guardian"
 API_SEARCH_URL = "https://content.guardianapis.com/search"
+VOCAB_NPEE_URL = "https://raw.githubusercontent.com/mahavivo/english-wordlists/master/NPEE_Wordlist.txt"
+VOCAB_HS_URL = "https://raw.githubusercontent.com/mahavivo/english-wordlists/master/Highschool_edited.txt"
 JINA_PREFIX = "https://r.jina.ai/"
 HISTORY_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pushed_urls.txt")
 
@@ -568,7 +570,63 @@ def choose_article():
     return title, author, date, paras, source, url
 
 
-def build_epub(title, source, date, paragraphs, source_url=""):
+def _fetch_word_set(url):
+    resp = requests.get(url, headers={"User-Agent": USER_AGENT}, timeout=20)
+    resp.encoding = "utf-8"
+    if resp.status_code != 200:
+        raise RuntimeError(f"词表下载失败 HTTP {resp.status_code}: {url}")
+    words = set()
+    for line in resp.text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        first = line.split()[0].strip().lower()
+        if re.fullmatch(r"[a-z]{3,}", first):
+            words.add(first)
+    return words
+
+
+def load_core_vocab():
+    try:
+        npee = _fetch_word_set(VOCAB_NPEE_URL)
+        hs = _fetch_word_set(VOCAB_HS_URL)
+        core = npee - hs
+        forms = set()
+        for w in core:
+            forms.add(w)
+            forms.update([w + "s", w + "es", w + "ed", w + "d", w + "ing"])
+            if w.endswith("e") and len(w) > 3:
+                forms.update([w[:-1] + "ing", w[:-1] + "ed"])
+            if w.endswith("y") and len(w) > 3 and w[-2] not in "aeiou":
+                forms.update([w[:-1] + "ies", w[:-1] + "ied"])
+            if len(w) >= 4 and w[-1] not in "aeiouwxy" and w[-2] in "aeiou" and w[-3] not in "aeiou":
+                forms.update([w + w[-1] + "ed", w + w[-1] + "ing"])
+        forms = {f for f in forms if len(f) >= 3}
+        print(f"[VOCAB] 考研大纲词 {len(npee)}，剔除高中基础词后核心词 {len(core)}，含常见词形变化共 {len(forms)} 个匹配形", flush=True)
+        return forms
+    except Exception as exc:
+        print(f"[VOCAB] 核心词表加载失败（降级不加粗继续推送）：{str(exc)[:120]}", flush=True)
+        return None
+
+
+def _render_paragraph_html(text, vocab_forms):
+    if not vocab_forms:
+        return escape(text), 0
+    parts = re.split(r"([A-Za-z]+)", text)
+    out = []
+    hits = 0
+    for i, seg in enumerate(parts):
+        if not seg:
+            continue
+        if i % 2 == 1 and seg.lower() in vocab_forms:
+            out.append(f"<b>{escape(seg)}</b>")
+            hits += 1
+        else:
+            out.append(escape(seg))
+    return "".join(out), hits
+
+
+def build_epub(title, source, date, paragraphs, source_url="", vocab_forms=None):
     word_count = sum(len(p.split()) for p in paragraphs)
     full_title = f"{date} | {title} | 约 {word_count} 词"
 
@@ -588,18 +646,28 @@ def build_epub(title, source, date, paragraphs, source_url=""):
             "body { font-family: serif; line-height: 1.6; margin: 1em; }"
             "h1 { font-size: 1.4em; line-height: 1.35; margin-bottom: 0.6em; }"
             ".meta { color: #555; font-size: 0.9em; margin-bottom: 1.2em; }"
+            "b, strong { font-weight: bold; }"
             "p { margin: 0 0 1em 0; text-align: left; }"
         ).encode("utf-8"),
     )
     book.add_item(css)
 
+    meta_line = f"{escape(source)} · {escape(date)} · 约 {word_count} 词"
+    if vocab_forms:
+        meta_line += " · 加粗为考研核心词"
     body_parts = [
         f"<h1>{escape(full_title)}</h1>",
-        f"<p class=\"meta\">{escape(source)} · {escape(date)} · 约 {word_count} 词</p>",
+        f"<p class=\"meta\">{meta_line}</p>",
     ]
     if source_url:
         body_parts.append(f"<p class=\"meta\">原文：<a href=\"{escape(source_url)}\">{escape(source_url)}</a></p>")
-    body_parts.extend(f"<p>{escape(p)}</p>" for p in paragraphs)
+    total_bold = 0
+    for p in paragraphs:
+        p_html, hits = _render_paragraph_html(p, vocab_forms)
+        total_bold += hits
+        body_parts.append(f"<p>{p_html}</p>")
+    if vocab_forms:
+        print(f"[VOCAB] 本文加粗核心词（含词形变化）共 {total_bold} 处，约占正文词数 {total_bold * 100.0 / max(1, word_count):.1f}%", flush=True)
 
     chapter = epub.EpubHtml(title=full_title, file_name="article.xhtml", lang="en")
     chapter.content = "\n".join(body_parts)
@@ -682,7 +750,8 @@ def main():
         full_title = f"{date} | {title} | 约 {sum(len(p.split()) for p in paragraphs)} 词"
 
         stage = "EPUB 生成"
-        epub_bytes = build_epub(title, source, date, paragraphs, url)
+        vocab_forms = load_core_vocab()
+        epub_bytes = build_epub(title, source, date, paragraphs, url, vocab_forms)
         print(f"[EPUB] 生成成功：{len(epub_bytes)} 字节，正文段落数={len(paragraphs)}，词数={sum(len(p.split()) for p in paragraphs)}")
 
         stage = "SMTP 发送"
