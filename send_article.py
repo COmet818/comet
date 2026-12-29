@@ -4,20 +4,30 @@ import os
 import re
 import smtplib
 import ssl
-import sys
+import time
 import traceback
 from datetime import datetime, timezone
 from email.message import EmailMessage
 from html import escape
+from urllib.parse import urljoin
 
 import requests
 from bs4 import BeautifulSoup
 from ebooklib import epub
 
-ARTICLE_URL = (
-    "https://www.theguardian.com/commentisfree/2026/dec/29/"
-    "80-generation-hope-had-it-all-wealth-health-polly-toynbee"
-)
+OFFICIAL_SECTIONS = {
+    "commentisfree": ("https://www.theguardian.com/commentisfree", "The Guardian Opinion"),
+    "business": ("https://www.theguardian.com/business", "The Guardian Business"),
+    "technology": ("https://www.theguardian.com/technology", "The Guardian Technology"),
+}
+DOMESTIC_LIST_URL = "https://readen.cn/journals/guardian"
+JINA_PREFIX = "https://r.jina.ai/"
+HISTORY_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pushed_urls.txt")
+
+MIN_WORDS = 400
+MAX_WORDS = 700
+FALLBACK_MIN_WORDS = 350
+FALLBACK_MAX_WORDS = 780
 
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -32,6 +42,27 @@ BODY_SELECTORS = [
     "article .content__article-body",
 ]
 
+TOPIC_GROUPS = {
+    "经济": ["economy", "economic", "inflation", "tax", "budget", "market", "trade", "tariff", "growth", "gdp", "wage", "job", "labour", "labor", "prices", "debt", "housing", "spending", "wealth", "pension", "rent", "energy price"],
+    "科技": ["technology", " tech ", "artificial intelligence", "ai ", "digital", "internet", "data", "algorithm", "robot", "cyber", "social media", "chip", "platform", "app "],
+    "教育": ["education", "school", "student", "university", "college", "teacher", "learning", "curriculum", "exam", "tuition", "graduate"],
+    "环境": ["climate", "environment", "carbon", "emission", "global warming", "green", "fossil", "nature", "biodiversity", "pollution", "planet", "renewable"],
+    "社会": ["society", "social", "public", "welfare", "health", "nhs", "inequality", "democracy", "policy", "government", "community", "council", "poverty", "care", "housing"],
+}
+
+ARGUMENT_MARKERS = [
+    "however", "therefore", "thus", "because", "consequently", "nevertheless", "nonetheless",
+    "argue", "argument", "suggest", "evidence", "should", "must", "need to", "in fact",
+    "for example", "for instance", "rather than", "instead", "the problem", "the point",
+    "propose", "reform", "means that", "the reason", "in reality", "on the contrary", "the case is",
+    "we should", "we must", "we need", "i believe", "in my view", "it is time", "cannot afford", "should not",
+]
+
+OFFTOPIC_KEYWORDS = [
+    "football", "premier league", "cricket", "tennis", "celebrity", "fashion", "recipe",
+    "wedding", "dating", "baby shower", "lipstick", "restaurant review", "album", "box office",
+]
+
 EMAIL_REQUIRED_VARS = (
     "SMTP_HOST",
     "SMTP_PORT",
@@ -42,7 +73,32 @@ EMAIL_REQUIRED_VARS = (
 )
 
 
-def fetch_html(url):
+def normalize_url(url):
+    return url.split("#")[0].split("?")[0].rstrip("/")
+
+
+def load_history():
+    if not os.path.exists(HISTORY_FILE):
+        return set()
+    with open(HISTORY_FILE, encoding="utf-8") as f:
+        return {normalize_url(line.strip()) for line in f if line.strip()}
+
+
+def save_history_entry(url):
+    url = normalize_url(url)
+    existing = load_history()
+    if url in existing:
+        return
+    lines = []
+    if os.path.exists(HISTORY_FILE):
+        with open(HISTORY_FILE, encoding="utf-8") as f:
+            lines = [ln.strip() for ln in f if ln.strip()]
+    lines.append(url)
+    with open(HISTORY_FILE, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines[-1000:]) + "\n")
+
+
+def fetch_html(url, timeout=25):
     resp = requests.get(
         url,
         headers={
@@ -51,15 +107,28 @@ def fetch_html(url):
             "Accept-Language": "en-US,en;q=0.9",
             "X-Return-Format": "html",
         },
-        timeout=30,
+        timeout=timeout,
     )
-    print(f"[FETCH] 抓取状态: HTTP {resp.status_code}，响应字节数: {len(resp.content)}，URL: {url}")
+    if resp.encoding is None or resp.encoding.lower() == "iso-8859-1":
+        resp.encoding = "utf-8"
+    print(f"[FETCH] HTTP {resp.status_code}，{len(resp.content)} 字节，{url}", flush=True)
     if resp.status_code != 200:
-        raise RuntimeError(
-            f"抓取返回非 200 状态码 HTTP {resp.status_code}，"
-            f"响应前 200 字符: {resp.text[:200]!r}"
-        )
+        raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:160]!r}")
     return resp.text
+
+
+def fetch_official(url, direct_state):
+    if direct_state.get("ok") is not False:
+        try:
+            html = fetch_html(url)
+            direct_state["ok"] = True
+            return html
+        except Exception as exc:
+            direct_state["ok"] = False
+            print(f"[FETCH] 官方直连不可用（{str(exc)[:90]}），后续官方链接改用 Jina 只读转发", flush=True)
+    html = fetch_html(JINA_PREFIX + url)
+    time.sleep(2)
+    return html
 
 
 def _clean_paragraphs(p_nodes):
@@ -68,7 +137,6 @@ def _clean_paragraphs(p_nodes):
     for p in p_nodes:
         if p.find_parent(["figure", "figcaption", "aside", "nav", "footer", "li"]):
             continue
-
         in_promo = False
         for parent in list(p.parents):
             if getattr(parent, "name", None) not in ("div", "section", "form"):
@@ -86,16 +154,11 @@ def _clean_paragraphs(p_nodes):
                 break
         if in_promo:
             continue
-
-        text = re.sub(r"\s+", " ", p.get_text("", strip=False)).strip()
+        text = re.sub(r"\s+", " ", p.get_text(" ", strip=False)).strip()
         if not text:
             continue
         low = text.lower()
-        if (
-            low.startswith("skip past newsletter")
-            or low.startswith("after newsletter promotion")
-            or low.startswith("thank you for your feedback")
-        ):
+        if low.startswith("skip past newsletter") or low.startswith("after newsletter promotion") or low.startswith("thank you for your feedback"):
             continue
         if text in seen:
             continue
@@ -104,22 +167,14 @@ def _clean_paragraphs(p_nodes):
     return paragraphs
 
 
-def extract_article(html):
-    soup = BeautifulSoup(html, "lxml")
-
-    title = ""
-    h1 = soup.select_one("h1[data-gu-name='headline']") or soup.select_one("article h1") or soup.find("h1")
-    if h1:
-        title = h1.get_text(" ", strip=True)
+def _extract_common_meta(soup):
+    h1 = soup.select_one("h1[data-gu-name='headline']") or soup.select_one("h1") or soup.find("h1")
+    title = h1.get_text(" ", strip=True) if h1 else ""
     if not title:
         og_title = soup.select_one('meta[property="og:title"]')
         if og_title and og_title.get("content"):
             title = og_title["content"].strip()
-    if not title and soup.title:
-        title = soup.title.get_text(" ", strip=True)
     title = re.sub(r"\s*\|\s*(?:Opinion\s*\|\s*)?The Guardian.*$", "", title).strip()
-    if not title:
-        raise RuntimeError("标题提取失败：og:title、h1、<title> 均为空")
 
     author = ""
     author_meta = soup.select_one('meta[name="author"]')
@@ -138,43 +193,299 @@ def extract_article(html):
         time_el = soup.select_one("time[datetime]") or soup.select_one("article time")
         if time_el:
             raw_date = time_el.get("datetime") or time_el.get_text(" ", strip=True)
-    date_match = re.search(r"\d{4}-\d{2}-\d{2}", raw_date or "")
-    date = date_match.group(0) if date_match else datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    if not date_match:
-        print(f"[EXTRACT] 未取到原始发布日期，回退使用当天 UTC 日期: {date}")
+    m = re.search(r"\d{4}-\d{2}-\d{2}", raw_date or "")
+    date = m.group(0) if m else datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    return title, author, date
 
-    candidate_results = []
+
+def extract_article(html):
+    soup = BeautifulSoup(html, "lxml")
+    title, author, date = _extract_common_meta(soup)
+    if not title:
+        raise RuntimeError("标题提取失败")
+
+    paragraphs = []
     for selector in BODY_SELECTORS:
         containers = soup.select(selector)
         p_nodes = []
         for c in containers:
             p_nodes.extend([c] if c.name == "p" else c.select("p"))
         cleaned = _clean_paragraphs(p_nodes)
-        preview = (cleaned[0][:77] + "...") if cleaned and len(cleaned[0]) > 80 else (cleaned[0] if cleaned else "(空)")
-        print(
-            f"[EXTRACT] 候选选择器 {selector!r}: 容器数={len(containers)}，"
-            f"有效段落数={len(cleaned)}，首段预览={preview!r}"
-        )
-        candidate_results.append((selector, cleaned))
-
-    chosen_selector = None
-    paragraphs = []
-    for selector, cleaned in candidate_results:
         if cleaned:
-            chosen_selector = selector
             paragraphs = cleaned
             break
-
     if not paragraphs:
         paragraphs = _clean_paragraphs(soup.select("article p"))
-        print(f"[EXTRACT] 保底选择器 'article p': 有效段落数={len(paragraphs)}")
-        chosen_selector = "article p" if paragraphs else None
-
-    print(f"[EXTRACT] 标题={title!r}，作者={author or '(未取到)'}，日期={date}，采用选择器={chosen_selector!r}")
     if not paragraphs:
-        raise RuntimeError("正文提取失败：候选选择器与保底 article p 均无有效正文段落")
-
+        raise RuntimeError("官方正文段落提取为空")
     return title, author, date, paragraphs
+
+
+def extract_domestic_article(html):
+    soup = BeautifulSoup(html, "lxml")
+    title, author, date = _extract_common_meta(soup)
+    container = soup.find("article") or soup.find("main")
+    if not container:
+        raise RuntimeError("转载页缺少 article 容器")
+
+    paragraphs = []
+    seen = set()
+    for p in container.find_all("p"):
+        if p.find_parent(["figure", "figcaption", "aside", "nav", "footer", "li"]):
+            continue
+        cls = " ".join(p.get("class", []))
+        if "italic" in cls or "text-sm" in cls:
+            continue
+        t = re.sub(r"\s+", " ", p.get_text(" ", strip=True)).strip()
+        zh = len(re.findall(r"[\u4e00-\u9fff]", t))
+        words = len(t.split())
+        if zh >= 3 or words < 5:
+            continue
+        low = t.lower()
+        if low.startswith("have an opinion") or "guardian today" in low or low.startswith("letters to the editor"):
+            continue
+        if t not in seen:
+            seen.add(t)
+            paragraphs.append(t)
+    if not title or not paragraphs:
+        raise RuntimeError("转载正文提取失败（标题或英文段落为空）")
+    return title, author or "The Guardian（国内转载）", date, paragraphs
+
+
+def score_paragraphs(title, paragraphs, level=""):
+    text = " ".join(paragraphs)
+    wc = sum(len(p.split()) for p in paragraphs)
+    if 400 <= wc <= 700:
+        wc_score = 40 - abs(wc - 550) * 0.03
+    elif FALLBACK_MIN_WORDS <= wc <= FALLBACK_MAX_WORDS:
+        wc_score = 24 - abs(wc - 550) * 0.02
+    else:
+        wc_score = 0
+
+    title_low = f" {title.lower()} "
+    body_low = f" {text[:4000].lower()} "
+    topic_hits = 0
+    for kws in TOPIC_GROUPS.values():
+        for kw in kws:
+            if kw.strip() in title_low:
+                topic_hits += 4
+            topic_hits += min(4, body_low.count(kw))
+    topic_score = min(25, topic_hits * 0.8)
+
+    offtopic_hits = sum(1 for kw in OFFTOPIC_KEYWORDS if kw in body_low)
+
+    arg_hits = sum(body_low.count(m) for m in ARGUMENT_MARKERS)
+    density = arg_hits * 100.0 / max(1, wc)
+    arg_score = min(25, density * 8.5)
+
+    words_alpha = re.findall(r"[A-Za-z]+", text)
+    long_ratio = sum(1 for w in words_alpha if len(w) >= 9) / max(1, len(words_alpha))
+    sents = [s for s in re.split(r"(?<=[.!?])\s+", text) if len(s.split()) >= 3]
+    avg_sent = wc / max(1, len(sents))
+    sent_penalty = max(0, abs(avg_sent - 21) - 4) * 0.7
+    long_penalty = max(0.0, long_ratio - 0.24) * 120 + max(0.0, 0.11 - long_ratio) * 120
+    read_score = max(0.0, 10 - sent_penalty - long_penalty)
+
+    bonus = 4.0 if level == "B2" else (2.0 if level == "C1" else 0.0)
+    if "the guardian view" in title_low:
+        bonus += 12.0
+    total = max(0.0, wc_score + topic_score + arg_score + read_score - offtopic_hits * 5 + bonus)
+    info = {
+        "wc": wc,
+        "avg_sent": round(avg_sent, 1),
+        "long_ratio": round(long_ratio * 100, 1),
+        "arg_per_100w": round(density, 2),
+        "topic": round(topic_score, 1),
+        "offtopic": offtopic_hits,
+    }
+    return total, info
+
+
+def parse_official_links(html, slug):
+    soup = BeautifulSoup(html, "lxml")
+    pat = re.compile(r"^https://www\.theguardian\.com/" + re.escape(slug) + r"/20\d{2}/[^/]+/[^/]+/[^/]+$")
+    links = []
+    seen = set()
+    for a in soup.find_all("a", href=True):
+        href = a["href"]
+        if href.startswith("/"):
+            href = "https://www.theguardian.com" + href
+        href = normalize_url(href)
+        if not pat.match(href):
+            continue
+        if any(x in href for x in ("/live/", "/gallery/", "/video/", "/interactive/", "/audio/")):
+            continue
+        if href in seen:
+            continue
+        seen.add(href)
+        links.append(href)
+    return links
+
+
+def select_official_section(slug, history, direct_state, max_fetch=8):
+    list_url, label = OFFICIAL_SECTIONS[slug]
+    html = fetch_official(list_url, direct_state)
+    urls = [u for u in parse_official_links(html, slug) if u not in history]
+    print(f"[SELECT] 官方栏目 {slug} 抓到 {len(urls)} 个未推送候选链接", flush=True)
+    if not urls:
+        return []
+
+    scored = []
+    for u in urls[:max_fetch]:
+        try:
+            art_html = fetch_official(u, direct_state)
+            title, author, date, paras = extract_article(art_html)
+            if "| letters" in title.lower() or "| letter" in title.lower():
+                continue
+            s, info = score_paragraphs(title, paras)
+            wc = info["wc"]
+            print(
+                f"[SELECT] 官方候选 得分={s:.1f} 词数={wc} 段数={len(paras)} "
+                f"均句长={info['avg_sent']} 长词比={info['long_ratio']}% 论证词频={info['arg_per_100w']} | {title[:70]}",
+                flush=True,
+            )
+            if wc >= 320:
+                scored.append((s, u, title, author, date, paras, label))
+        except Exception as exc:
+            print(f"[SELECT] 跳过候选 {u}：{str(exc)[:120]}", flush=True)
+            if "AbuseAlleviationError" in str(exc) or "HTTP 403" in str(exc):
+                time.sleep(1)
+        valid_400_700 = [x for x in scored if 400 <= sum(len(p.split()) for p in x[5]) <= 700]
+        if len(scored) >= 3 and len(valid_400_700) >= 2 and max(x[0] for x in valid_400_700) >= 78:
+            break
+    return scored
+
+
+def _card_prelim_score(card_text, title_guess):
+    low = card_text.lower()
+    if (
+        re.search(r"\bletters?\b", low)
+        or "review –" in low or "review -" in low or "review:" in low
+        or any(k in low for k in ("did you solve", "crossword", "country diary", "blind date", "the quiz"))
+    ):
+        return None
+    m = re.search(r"(\d+)\s*词", card_text)
+    wc_hint = int(m.group(1)) if m else 0
+    lvl_m = re.search(r"\b(B1|B2|C1)\b", card_text)
+    lvl = lvl_m.group(1) if lvl_m else ""
+
+    tags = re.findall(r"#([^\s#]+)", card_text)
+    tag_score = 0
+    for t in tags:
+        if any(g in t for g in ("社会", "科技", "教育", "环境", "经济", "商业")):
+            tag_score += 10
+    title_bonus = 0
+    if "the guardian view" in low:
+        title_bonus += 12
+    title_low = " " + low + " "
+    for kws in TOPIC_GROUPS.values():
+        if any(kw.strip() in title_low for kw in kws[:8]):
+            title_bonus += 4
+    level_score = 8 if lvl == "B2" else (4 if lvl == "C1" else 0)
+    if 400 <= wc_hint <= 700:
+        wc_score = 20
+    elif FALLBACK_MIN_WORDS <= wc_hint <= FALLBACK_MAX_WORDS:
+        wc_score = 10
+    else:
+        return None
+    return wc_score + tag_score + level_score + title_bonus, lvl, tags, wc_hint
+
+
+def select_from_domestic(history):
+    print("[SELECT] 切换到国内转载卫报源：readen.cn 卫报频道", flush=True)
+    cards = {}
+    for page in range(1, 9):
+        url = DOMESTIC_LIST_URL if page == 1 else f"{DOMESTIC_LIST_URL}?page={page}"
+        try:
+            html = fetch_html(url, timeout=20)
+        except Exception as exc:
+            print(f"[SELECT] 国内列表第 {page} 页抓取失败：{str(exc)[:100]}", flush=True)
+            break
+        soup = BeautifulSoup(html, "lxml")
+        page_new = 0
+        for a in soup.find_all("a", href=True):
+            href = normalize_url(urljoin(DOMESTIC_LIST_URL, a["href"]))
+            if "/articles/" not in href or href in history or href in cards:
+                continue
+            txt = a.get_text(" ", strip=True)
+            prelim = _card_prelim_score(txt, txt)
+            if prelim is None:
+                continue
+            ps, lvl, tags, wc_hint = prelim
+            cards[href] = (ps, lvl, tags, wc_hint)
+            page_new += 1
+        if page_new == 0 and page >= 3:
+            break
+
+    ranked = sorted(cards.items(), key=lambda kv: kv[1][0], reverse=True)
+    print(f"[SELECT] 国内转载初筛候选 {len(ranked)} 个，准备细查前 14 篇正文", flush=True)
+    scored = []
+    for u, (ps, lvl, tags, wc_hint) in ranked[:14]:
+        try:
+            html = fetch_html(u, timeout=20)
+            title, author, date, paras = extract_domestic_article(html)
+            s, info = score_paragraphs(title, paras, level=lvl)
+            wc = info["wc"]
+            print(
+                f"[SELECT] 国内候选 得分={s:.1f} 词数={wc} 标签={tags} 等级={lvl} "
+                f"均句长={info['avg_sent']} 长词比={info['long_ratio']}% | {title[:70]}",
+                flush=True,
+            )
+            if wc >= FALLBACK_MIN_WORDS:
+                scored.append((s, u, title, author, date, paras, "The Guardian（国内转载）"))
+        except Exception as exc:
+            print(f"[SELECT] 国内候选抓取失败 {u}：{str(exc)[:100]}", flush=True)
+        time.sleep(0.6)
+    return scored
+
+
+def _pick_best(items):
+    in_range = [x for x in items if 400 <= sum(len(p.split()) for p in x[5]) <= 700]
+    if in_range:
+        return max(in_range, key=lambda x: x[0])
+    fallback_range = [
+        x for x in items
+        if FALLBACK_MIN_WORDS <= sum(len(p.split()) for p in x[5]) <= FALLBACK_MAX_WORDS
+    ]
+    if fallback_range:
+        return max(fallback_range, key=lambda x: x[0])
+    return None
+
+
+def choose_article():
+    history = load_history()
+    print(f"[SELECT] 已推送历史记录 {len(history)} 篇（将自动跳过）", flush=True)
+    direct_state = {"ok": True}
+
+    opinion = []
+    try:
+        opinion = select_official_section("commentisfree", history, direct_state, max_fetch=8)
+    except Exception as exc:
+        print(f"[SELECT] 卫报官方 Opinion 列表/抓取异常：{str(exc)[:150]}", flush=True)
+
+    chosen = _pick_best(opinion)
+    if chosen is None:
+        print("[SELECT] Opinion 未选出 400–700 词合适文章，降级卫报经济/科技栏目", flush=True)
+        econ_tech = []
+        for slug in ("business", "technology"):
+            try:
+                econ_tech.extend(select_official_section(slug, history, direct_state, max_fetch=5))
+            except Exception as exc:
+                print(f"[SELECT] 官方栏目 {slug} 抓取失败：{str(exc)[:120]}", flush=True)
+        chosen = _pick_best(econ_tech)
+
+    if chosen is None:
+        domestic = select_from_domestic(history)
+        chosen = _pick_best(domestic)
+        if chosen is None and opinion:
+            chosen = _pick_best(opinion)
+
+    if chosen is None:
+        raise RuntimeError("所有来源均未选出符合词数（约 400–700 词）且正文完整、未推送过的候选文章")
+
+    score, url, title, author, date, paras, source = chosen
+    print(f"[SELECT] 最终选定：来源={source}，URL={url}，标题={title!r}，词数={sum(len(p.split()) for p in paras)}，得分={score:.1f}", flush=True)
+    return title, author, date, paras, source, url
 
 
 def build_epub(title, source, date, paragraphs):
@@ -249,12 +560,7 @@ def send_email(epub_bytes, title):
     msg["From"] = mail_from
     msg["To"] = kindle_email
     msg.set_content(f"{title}\n\nSee attached EPUB.")
-    msg.add_attachment(
-        epub_bytes,
-        maintype="application",
-        subtype="epub+zip",
-        filename=filename,
-    )
+    msg.add_attachment(epub_bytes, maintype="application", subtype="epub+zip", filename=filename)
 
     context = ssl.create_default_context()
     ssl_error = None
@@ -263,11 +569,11 @@ def send_email(epub_bytes, title):
             server.login(smtp_user, smtp_pass)
             _deliver_message(server, msg)
         result = f"成功（SMTP_SSL {smtp_host}:{primary_port}）"
-        print(f"[SMTP] SMTP 发送结果: {result}")
+        print(f"[SMTP] SMTP 发送结果: {result}", flush=True)
         return result
     except Exception as exc:
         ssl_error = f"{type(exc).__name__}: {exc}"
-        print(f"[SMTP] SMTP_SSL 465/{primary_port} 发送失败: {ssl_error}；改试 STARTTLS 587")
+        print(f"[SMTP] SMTP_SSL 发送失败: {ssl_error}；改试 STARTTLS 587", flush=True)
 
     fallback_port = 587 if primary_port in (465, 587) else primary_port
     try:
@@ -278,7 +584,7 @@ def send_email(epub_bytes, title):
             server.login(smtp_user, smtp_pass)
             _deliver_message(server, msg)
         result = f"成功（STARTTLS {smtp_host}:{fallback_port}）"
-        print(f"[SMTP] SMTP 发送结果: {result}")
+        print(f"[SMTP] SMTP 发送结果: {result}", flush=True)
         return result
     except Exception as tls_exc:
         raise RuntimeError(
@@ -288,42 +594,26 @@ def send_email(epub_bytes, title):
 
 
 def main():
-    stage = "抓取 (fetch_html)"
+    stage = "选文与抓取"
     try:
-        try:
-            html = fetch_html(ARTICLE_URL)
-            fetch_status = "HTTP 200（直连）"
-        except Exception as direct_exc:
-            print(f"[FETCH] 直连未成功（{type(direct_exc).__name__}: {direct_exc}），回退 Jina Reader 只读转发获取同一篇文章")
-            html = fetch_html("https://r.jina.ai/" + ARTICLE_URL)
-            fetch_status = "HTTP 200（经 Jina Reader 转发）"
+        title, author, date, paragraphs, source, url = choose_article()
+        full_title = f"{date} | {title} | 约 {sum(len(p.split()) for p in paragraphs)} 词"
 
-        stage = "正文提取 (extract_article)"
-        title, author, date, paragraphs = extract_article(html)
-        word_count = sum(len(p.split()) for p in paragraphs)
-
-        stage = "EPUB 生成 (build_epub)"
-        source = "The Guardian Opinion" + (f" · {author}" if author else "")
-        full_title = f"{date} | {title} | 约 {word_count} 词"
+        stage = "EPUB 生成"
         epub_bytes = build_epub(title, source, date, paragraphs)
-        print(f"[EPUB] EPUB 字节数: {len(epub_bytes)}，EPUB 标题: {full_title}")
+        print(f"[EPUB] 生成成功：{len(epub_bytes)} 字节，正文段落数={len(paragraphs)}，词数={sum(len(p.split()) for p in paragraphs)}")
 
-        stage = "SMTP 发送 (send_email)"
-        smtp_result = send_email(epub_bytes, full_title)
+        stage = "SMTP 发送"
+        send_email(epub_bytes, full_title)
 
-        print("===== 运行结果汇总 =====")
-        print(f"抓取状态: {fetch_status}")
-        print(f"正文段落数: {len(paragraphs)}")
-        print(f"词数: {word_count}")
-        print(f"EPUB 字节数: {len(epub_bytes)}")
-        print(f"SMTP 发送结果: {smtp_result}")
+        save_history_entry(url)
+        print(f"[SELECT] 已写入推送历史: {url}")
     except Exception as exc:
-        print("===== 运行失败 =====", file=sys.stderr)
-        print(f"失败阶段: {stage}", file=sys.stderr)
-        print(f"根因类型: {type(exc).__name__}", file=sys.stderr)
-        print(f"根因信息: {exc}", file=sys.stderr)
-        traceback.print_exc(file=sys.stderr)
-        sys.exit(1)
+        print(f"\n========== 失败诊断 ==========")
+        print(f"失败阶段: {stage}")
+        print(f"根因信息: {type(exc).__name__}: {exc}")
+        traceback.print_exc()
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":
