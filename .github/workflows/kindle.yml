@@ -2,8 +2,8 @@ name: kindle-opinion-epub
 
 on:
   schedule:
-    # UTC 00:00 = 北京时间周一、周三、周五早上 8:00
-    - cron: "0 0 * * 1,3,5"
+    # 错峰分钟避开整点高负载丢弃；UTC 00:13 = 北京时间周一、周三、周五早上 8:13
+    - cron: "13 0 * * 1,3,5"
   workflow_dispatch:
 
 permissions:
